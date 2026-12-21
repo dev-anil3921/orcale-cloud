@@ -1,0 +1,244 @@
+name: Create OCI Always Free VM
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_email:
+        description: 'Send a test SMTP email only (skip OCI launch)'
+        type: boolean
+        required: false
+        default: false
+  schedule:
+    # Off-peak minute to avoid GitHub's :00/:15/:30 queue congestion.
+    # Disable or remove this schedule once your VM is running.
+    - cron: '17 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: oci-free-vm
+  cancel-in-progress: false
+
+jobs:
+  provision-vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DISPLAY_NAME: free-arm-vm
+
+    steps:
+      - name: Install OCI CLI
+        if: ${{ !inputs.test_email }}
+        run: python3 -m pip install --quiet oci-cli
+
+      - name: Configure OCI CLI
+        if: ${{ !inputs.test_email }}
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          OCI_USER_OCID=$(printf '%s' "$OCI_USER_OCID" | tr -d '[:space:]"'\''|')
+          OCI_TENANCY_OCID=$(printf '%s' "$OCI_TENANCY_OCID" | tr -d '[:space:]"'\''|')
+          OCI_FINGERPRINT=$(printf '%s' "$OCI_FINGERPRINT" | tr -d '[:space:]"'\''|')
+          OCI_REGION=$(printf '%s' "$OCI_REGION" | tr -d '[:space:]"'\''|')
+
+          for var in OCI_USER_OCID OCI_TENANCY_OCID OCI_FINGERPRINT OCI_REGION OCI_PRIVATE_KEY; do
+            if [ -z "${!var}" ]; then
+              echo "ERROR: Missing or empty secret for $var"
+              exit 1
+            fi
+          done
+
+          mkdir -p ~/.oci
+          printf '%s\n' "$OCI_PRIVATE_KEY" | tr -d '\r' > ~/.oci/oci_api_key.pem
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=${OCI_USER_OCID}
+          fingerprint=${OCI_FINGERPRINT}
+          tenancy=${OCI_TENANCY_OCID}
+          region=${OCI_REGION}
+          key_file=${HOME}/.oci/oci_api_key.pem
+          EOF
+          chmod 600 ~/.oci/oci_api_key.pem ~/.oci/config
+
+      - name: Check if VM already exists or launch it
+        id: launch
+        if: ${{ !inputs.test_email }}
+        env:
+          COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
+          SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
+          AD: ${{ secrets.OCI_AVAILABILITY_DOMAIN }}
+          IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
+          SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+        run: |
+          COMPARTMENT_ID=$(printf '%s' "$COMPARTMENT_ID" | tr -d '[:space:]"'\''|')
+          SUBNET_ID=$(printf '%s' "$SUBNET_ID" | tr -d '[:space:]"'\''|')
+          IMAGE_ID=$(printf '%s' "$IMAGE_ID" | tr -d '[:space:]"'\''|')
+          AD=$(printf '%s' "$AD" | tr -d '\r\n"'\''|' | xargs)
+
+          for var in COMPARTMENT_ID SUBNET_ID AD IMAGE_ID SSH_PUBLIC_KEY; do
+            if [ -z "${!var}" ]; then
+              echo "ERROR: Missing or empty secret for $var"
+              exit 1
+            fi
+          done
+
+          printf '%s\n' "$SSH_PUBLIC_KEY" | tr -d '\r' > /tmp/id_pub.key
+          if ! grep -qE '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-)' /tmp/id_pub.key; then
+            echo "ERROR: OCI_SSH_PUBLIC_KEY must start with ssh-ed25519 or ssh-rsa"
+            exit 1
+          fi
+
+          for state in RUNNING PROVISIONING STARTING STOPPED; do
+            EXISTING_ID=$(oci compute instance list \
+              --compartment-id "$COMPARTMENT_ID" \
+              --display-name "$DISPLAY_NAME" \
+              --lifecycle-state "$state" \
+              --query 'data[0].id' \
+              --raw-output 2>/tmp/list.err) || { echo 'OCI instance lookup failed.'; exit 1; }
+
+            if [ -n "$EXISTING_ID" ] && [ "$EXISTING_ID" != "None" ]; then
+              echo "Instance already exists ($state). Skipping launch."
+              exit 0
+            fi
+          done
+
+          CREATED_ID=""
+          for attempt in $(seq 1 5); do
+            echo "Launch attempt $attempt/5..."
+            set +e
+            oci compute instance launch \
+              --compartment-id "$COMPARTMENT_ID" \
+              --availability-domain "$AD" \
+              --shape "VM.Standard.A1.Flex" \
+              --shape-config '{"ocpus": 2, "memoryInGBs": 12}' \
+              --image-id "$IMAGE_ID" \
+              --subnet-id "$SUBNET_ID" \
+              --assign-public-ip true \
+              --display-name "$DISPLAY_NAME" \
+              --ssh-authorized-keys-file /tmp/id_pub.key \
+              --wait-for-state RUNNING \
+              --query 'data.id' \
+              --raw-output > /tmp/launch.id 2> /tmp/launch.err
+            LAUNCH_RC=$?
+            set -e
+
+            if [ $LAUNCH_RC -eq 0 ]; then
+              CREATED_ID=$(tr -d '[:space:]' < /tmp/launch.id)
+              break
+            fi
+
+            if grep -q "Out of host capacity" /tmp/launch.err; then
+              if [ "$attempt" -lt 5 ]; then
+                echo "Out of host capacity — waiting 60s before retry..."
+                sleep 60
+                continue
+              fi
+              echo "Out of host capacity on all 5 attempts — will retry on next schedule."
+              exit 0
+            fi
+
+            echo 'OCI launch failed (non-capacity error). Check OCI console.'
+            exit $LAUNCH_RC
+          done
+
+          INSTANCE_ID="$CREATED_ID"
+          PUBLIC_IP=$(oci compute instance list-vnics \
+            --instance-id "$INSTANCE_ID" \
+            --query 'data[0]."public-ip"' \
+            --raw-output 2>/tmp/vnic.err || true)
+
+          echo "::add-mask::$INSTANCE_ID"
+          if [ -n "$PUBLIC_IP" ]; then
+            echo "::add-mask::$PUBLIC_IP"
+          fi
+
+          echo "Instance created successfully. Check your email for connection details."
+
+          echo "created=true" >> "$GITHUB_OUTPUT"
+          echo "instance_id=$INSTANCE_ID" >> "$GITHUB_OUTPUT"
+          echo "public_ip=$PUBLIC_IP" >> "$GITHUB_OUTPUT"
+
+      - name: Send SMTP email notification
+        if: ${{ steps.launch.outputs.created == 'true' || inputs.test_email }}
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          SMTP_TO: ${{ secrets.SMTP_TO }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
+          PUBLIC_IP: ${{ steps.launch.outputs.public_ip }}
+          IS_TEST: ${{ inputs.test_email }}
+        run: |
+          python3 - <<'EOF'
+          import os
+          import smtplib
+          import ssl
+          import sys
+          from email.message import EmailMessage
+
+          host = os.environ["SMTP_HOST"].strip()
+          port = int(os.environ.get("SMTP_PORT", "587").strip() or "587")
+          user = os.environ.get("SMTP_USER", "").strip()
+          password = os.environ.get("SMTP_PASSWORD", "").strip("\r\n")
+          mail_from = os.environ["SMTP_FROM"].strip()
+          mail_to = os.environ["SMTP_TO"].strip()
+          region = os.environ.get("OCI_REGION", "").strip()
+          instance_id = os.environ.get("INSTANCE_ID", "")
+          public_ip = os.environ.get("PUBLIC_IP", "")
+          is_test = os.environ.get("IS_TEST", "").lower() == "true"
+
+          msg = EmailMessage()
+          msg["From"] = mail_from
+          msg["To"] = mail_to
+
+          if is_test and not instance_id:
+              msg["Subject"] = "OCI VM Workflow — Test Email (SMTP Works)"
+              msg.set_content(
+                  "Your GitHub Actions SMTP notification is configured properly!\n"
+                  "You will receive an email with the IP address as soon as your OCI VM is created.\n"
+              )
+          else:
+              msg["Subject"] = f"OCI Always Free VM Created ({public_ip or 'Ready'})"
+              msg.set_content(
+                  f"Your Oracle Cloud Always Free VM has been created!\n\n"
+                  f"Name: {os.environ.get('DISPLAY_NAME', 'free-arm-vm')}\n"
+                  f"Region: {region}\n"
+                  f"Shape: VM.Standard.A1.Flex (2 OCPUs, 12 GB RAM)\n"
+                  f"Public IP: {public_ip}\n"
+                  f"Instance ID: {instance_id}\n\n"
+                  f"Connect via SSH:\n"
+                  f"ssh ubuntu@{public_ip}\n"
+              )
+
+          try:
+              if port == 465:
+                  with smtplib.SMTP_SSL(host, port, timeout=30, context=ssl.create_default_context()) as server:
+                      if user and password:
+                          server.login(user, password)
+                      server.send_message(msg)
+              else:
+                  with smtplib.SMTP(host, port, timeout=30) as server:
+                      server.ehlo()
+                      server.starttls(context=ssl.create_default_context())
+                      server.ehlo()
+                      if user and password:
+                          server.login(user, password)
+                      server.send_message(msg)
+
+          except Exception:
+              print('SMTP notification failed.', file=sys.stderr)
+              sys.exit(1)
+
+          print("Notification email sent successfully.")
+          EOF
+
+      - name: Remove temporary credentials and OCI output
+        if: ${{ always() }}
+        run: rm -f ~/.oci/oci_api_key.pem ~/.oci/config /tmp/id_pub.key /tmp/launch.id /tmp/launch.err /tmp/list.err /tmp/vnic.err
