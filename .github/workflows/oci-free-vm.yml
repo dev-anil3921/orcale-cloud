@@ -11,7 +11,7 @@ on:
   schedule:
     # Off-peak minute to avoid GitHub's :00/:15/:30 queue congestion.
     # Disable or remove this schedule once your VM is running.
-    - cron: '17 * * * *'
+    - cron: '7,22,37,52 * * * *'
 
 permissions: {}
 
@@ -21,8 +21,8 @@ concurrency:
 
 jobs:
   provision-vm:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
     env:
       DISPLAY_NAME: free-arm-vm
 
@@ -106,13 +106,29 @@ jobs:
             fi
           done
 
+          # Discover domains only when the subnet is regional. Fail closed on lookup errors.
+          SUBNET_AD=$(oci network subnet get --subnet-id "$SUBNET_ID" --query 'data."availability-domain"' --raw-output 2>/tmp/list.err) || { echo 'Subnet lookup failed.'; exit 1; }
+          DOMAINS=("$AD")
+          if [ -z "$SUBNET_AD" ] || [ "$SUBNET_AD" = "None" ] || [ "$SUBNET_AD" = "null" ]; then
+            if oci iam availability-domain list --compartment-id "$COMPARTMENT_ID" --query 'data[].name' --output json >/tmp/domains.json 2>/tmp/list.err; then
+              while IFS= read -r domain; do
+                if [ "$domain" != "$AD" ]; then DOMAINS+=("$domain"); fi
+              done < <(python3 -c 'import json; print("\n".join(json.load(open("/tmp/domains.json"))))')
+            fi
+          else
+            DOMAINS=("$SUBNET_AD")
+          fi
+          for domain in "${DOMAINS[@]}"; do echo "::add-mask::$domain"; done
+
           CREATED_ID=""
           for attempt in $(seq 1 5); do
-            echo "Launch attempt $attempt/5..."
+            INDEX=$(( (attempt - 1 + GITHUB_RUN_NUMBER) % ${#DOMAINS[@]} ))
+            echo "Launch attempt $attempt/5 (domain slot $((INDEX+1)))..."
+            TOKEN=$(python3 -c 'import uuid; print(uuid.uuid4())')
             set +e
             oci compute instance launch \
               --compartment-id "$COMPARTMENT_ID" \
-              --availability-domain "$AD" \
+              --availability-domain "${DOMAINS[$INDEX]}" \
               --shape "VM.Standard.A1.Flex" \
               --shape-config '{"ocpus": 2, "memoryInGBs": 12}' \
               --image-id "$IMAGE_ID" \
@@ -120,29 +136,70 @@ jobs:
               --assign-public-ip true \
               --display-name "$DISPLAY_NAME" \
               --ssh-authorized-keys-file /tmp/id_pub.key \
-              --wait-for-state RUNNING \
+              --opc-retry-token "$TOKEN" \
+              --max-retries 0 \
               --query 'data.id' \
               --raw-output > /tmp/launch.id 2> /tmp/launch.err
             LAUNCH_RC=$?
             set -e
 
-            if [ $LAUNCH_RC -eq 0 ]; then
+            if [ "$LAUNCH_RC" -eq 0 ]; then
               CREATED_ID=$(tr -d '[:space:]' < /tmp/launch.id)
               break
             fi
 
-            if grep -q "Out of host capacity" /tmp/launch.err; then
-              if [ "$attempt" -lt 5 ]; then
-                echo "Out of host capacity — waiting 60s before retry..."
-                sleep 60
-                continue
-              fi
-              echo "Out of host capacity on all 5 attempts — will retry on next schedule."
+            # Never print raw API errors. Only fixed categories and allowlisted status.
+            CATEGORY=$(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          raw = Path("/tmp/launch.err").read_text(errors="replace")
+          if "out of host capacity" in raw.lower():
+              print("capacity")
+          else:
+              data = {}
+              for i, c in enumerate(raw):
+                  if c == "{":
+                      try:
+                          obj, _ = json.JSONDecoder().raw_decode(raw[i:])
+                          if isinstance(obj, dict) and "status" in obj:
+                              data = obj
+                              break
+                      except ValueError:
+                          pass
+              status = data.get("status")
+              if status == 429:
+                  print("rate-limit")
+              elif status in (500, 502, 503, 504):
+                  print("transient-service")
+              elif status in (400, 401, 403, 404, 409):
+                  print("http-" + str(status))
+              else:
+                  print("unknown")
+          PY
+            )
+            echo "OCI result: $CATEGORY"
+            if [ "$CATEGORY" = "rate-limit" ]; then
+              echo "Rate limited; deferring to next scheduled run."
               exit 0
             fi
-
-            echo 'OCI launch failed (non-capacity error). Check OCI console.'
-            exit $LAUNCH_RC
+            if [ "$CATEGORY" = "capacity" ]; then
+              if [ "$attempt" -lt 5 ]; then sleep $((30 * attempt + RANDOM % 20)); fi
+              continue
+            fi
+            # Ambiguous service errors may have created a VM. Do not issue another
+            # launch with a new token until the next scheduled instance lookup.
+            echo "Launch stopped; next schedule will recheck existing instances."
+            exit 1
+          done
+          if [ -z "$CREATED_ID" ]; then
+            echo "Capacity unavailable after 5 attempts."
+            exit 0
+          fi
+          echo "::add-mask::$CREATED_ID"
+          for poll in $(seq 1 12); do
+            STATE=$(oci compute instance get --instance-id "$CREATED_ID" --query 'data."lifecycle-state"' --raw-output 2>/tmp/launch.err || true)
+            if [ "$STATE" = "RUNNING" ]; then break; fi
+            sleep 10
           done
 
           INSTANCE_ID="$CREATED_ID"
@@ -241,4 +298,4 @@ jobs:
 
       - name: Remove temporary credentials and OCI output
         if: ${{ always() }}
-        run: rm -f ~/.oci/oci_api_key.pem ~/.oci/config /tmp/id_pub.key /tmp/launch.id /tmp/launch.err /tmp/list.err /tmp/vnic.err
+        run: rm -f ~/.oci/oci_api_key.pem ~/.oci/config /tmp/id_pub.key /tmp/launch.id /tmp/launch.err /tmp/list.err /tmp/vnic.err /tmp/domains.json
