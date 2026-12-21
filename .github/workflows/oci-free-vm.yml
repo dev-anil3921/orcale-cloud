@@ -124,7 +124,6 @@ jobs:
           for attempt in $(seq 1 5); do
             INDEX=$(( (attempt - 1 + GITHUB_RUN_NUMBER) % ${#DOMAINS[@]} ))
             echo "Launch attempt $attempt/5 (domain slot $((INDEX+1)))..."
-            TOKEN=$(python3 -c 'import uuid; print(uuid.uuid4())')
             set +e
             oci compute instance launch \
               --compartment-id "$COMPARTMENT_ID" \
@@ -136,8 +135,6 @@ jobs:
               --assign-public-ip true \
               --display-name "$DISPLAY_NAME" \
               --ssh-authorized-keys-file /tmp/id_pub.key \
-              --opc-retry-token "$TOKEN" \
-              --max-retries 0 \
               --query 'data.id' \
               --raw-output > /tmp/launch.id 2> /tmp/launch.err
             LAUNCH_RC=$?
@@ -153,7 +150,11 @@ jobs:
           import json
           from pathlib import Path
           raw = Path("/tmp/launch.err").read_text(errors="replace")
-          if "out of host capacity" in raw.lower():
+          if "no such option" in raw.lower() or "unexpected extra argument" in raw.lower():
+              print("cli-invalid-option")
+          elif "invalid value" in raw.lower() or "missing option" in raw.lower():
+              print("cli-invalid-value")
+          elif "out of host capacity" in raw.lower():
               print("capacity")
           else:
               data = {}
@@ -187,7 +188,7 @@ jobs:
               continue
             fi
             # Ambiguous service errors may have created a VM. Do not issue another
-            # launch with a new token until the next scheduled instance lookup.
+            # launch until the next scheduled instance lookup.
             echo "Launch stopped; next schedule will recheck existing instances."
             exit 1
           done
