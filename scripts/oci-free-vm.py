@@ -64,7 +64,13 @@ def cooled_down(runs, current_id, now, jobs_for_run):
             if now - updated >= dt.timedelta(hours=6):
                 continue
         for job in jobs_for_run(run["id"]):
-            for step in job.get("steps", []):
+            steps = job.get("steps", [])
+            capacity_confirmed = any(s.get("name") == "OCI confirmed capacity rejection" and
+                                     s.get("conclusion") == "success" for s in steps)
+            rate_limited = any(s.get("name") == "OCI confirmed rate limit" and
+                               s.get("conclusion") == "success" for s in steps)
+            delay = dt.timedelta(minutes=30) if capacity_confirmed and not rate_limited else dt.timedelta(hours=6)
+            for step in steps:
                 if step.get("name") not in ("OCI request phase", "One guarded launch attempt"):
                     continue
                 if step.get("conclusion") == "skipped" or step.get("status") == "queued":
@@ -79,12 +85,12 @@ def cooled_down(runs, current_id, now, jobs_for_run):
                 last = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
                 if last.tzinfo is None:
                     raise Stop("Invalid workflow completion timestamp.")
-                if now - max(started, last) < dt.timedelta(hours=6):
+                if now - max(started, last) < delay:
                     return False
     return True
 
 
-def launch_once(oci, set_enabled, args):
+def launch_once(oci, set_enabled, args, record_result=lambda category: None):
     # Acknowledged durable disable BEFORE the request. Failure/cancellation leaves
     # subsequent scheduled runs disabled, even if OCI accepted the request.
     set_enabled(False)
@@ -92,8 +98,10 @@ def launch_once(oci, set_enabled, args):
     if result.returncode:
         category = rejection(result.stderr)
         if category in ("capacity", "rate-limit"):
+            record_result(category)
             set_enabled(True)
-            print(f"OCI {category}; no immediate retry. No further launch for at least six hours; schedule timing may vary.")
+            wait = "30 minutes" if category == "capacity" else "six hours"
+            print(f"OCI {category}; no immediate retry. Retry after {wait}; schedule timing may vary.")
             return
         raise Stop("Launch outcome needs inspection. Workflow remains disabled; do not blindly re-enable.")
     try:
@@ -168,7 +176,7 @@ def main(phase="provision"):
         def jobs(run_id):
             return pages(f"actions/runs/{int(run_id)}/jobs?filter=all", "jobs")
         if not cooled_down(history, env["GITHUB_RUN_ID"], now, jobs):
-            print("Six-hour cooldown since the last OCI request phase has not elapsed. This check does not reset it.")
+            print("Retry wait has not elapsed: 30 minutes after confirmed capacity rejection; six hours for rate limits or unclassified prior attempts. This check does not reset it.")
             return
         with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             output.write("ready=true\n")
@@ -234,6 +242,10 @@ def main(phase="provision"):
             raise Stop("Choose the reviewed Ubuntu 24.04 aarch64 platform image.")
         if image.get("compartment-id") is not None:
             raise Stop("Custom images are not permitted by this free-platform-image workflow.")
+        def record_result(category):
+            with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                output.write(f"retry_reason={category}\n")
+
         launch_once(oci, enabled, ["compute", "instance", "launch",
             "--compartment-id", env["OCI_COMPARTMENT_ID"], "--availability-domain", ad,
             "--shape", "VM.Standard.A1.Flex", "--shape-config", '{"ocpus":2,"memoryInGBs":12}',
@@ -241,7 +253,7 @@ def main(phase="provision"):
             "--subnet-id", env["OCI_SUBNET_ID"], "--assign-public-ip", "true",
             "--is-pv-encryption-in-transit-enabled", "true",
             "--instance-options", '{"areLegacyImdsEndpointsDisabled":true}',
-            "--display-name", "po-watchdog-pilot", "--ssh-authorized-keys-file", str(ssh)])
+            "--display-name", "po-watchdog-pilot", "--ssh-authorized-keys-file", str(ssh)], record_result)
 
 
 if __name__ == "__main__":
