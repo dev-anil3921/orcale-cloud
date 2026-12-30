@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import urllib.request
 
@@ -48,16 +49,38 @@ def deadline(value, now):
         return False
 
 
-def cooled_down(runs, current_id, now):
-    """Include failed/cancelled runs: neither proves no remote request occurred."""
+def cooled_down(runs, current_id, now, jobs_for_run):
+    """Only entered OCI request steps consume cooldown, never skipped gates.
+
+    Legacy steps count conservatively during migration to this workflow version.
+    """
     for run in runs:
-        if str(run["id"]) == str(current_id):
+        if str(run["id"]) == str(current_id) or run.get("conclusion") == "skipped":
             continue
-        started = dt.datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
-        if started.tzinfo is None:
-            raise Stop("Invalid workflow history timestamp.")
-        if now - started < dt.timedelta(hours=6):
-            return False
+        if run.get("status") == "completed" and run.get("updated_at"):
+            updated = dt.datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+            if updated.tzinfo is None:
+                raise Stop("Invalid run update timestamp.")
+            if now - updated >= dt.timedelta(hours=6):
+                continue
+        for job in jobs_for_run(run["id"]):
+            for step in job.get("steps", []):
+                if step.get("name") not in ("OCI request phase", "One guarded launch attempt"):
+                    continue
+                if step.get("conclusion") == "skipped" or step.get("status") == "queued":
+                    continue
+                if not step.get("started_at"):
+                    raise Stop("Incomplete OCI step history; no requests permitted.")
+                started = dt.datetime.fromisoformat(step["started_at"].replace("Z", "+00:00"))
+                if started.tzinfo is None:
+                    raise Stop("Invalid workflow step timestamp.")
+                # Use completion time when available: launch may occur late in a step.
+                stamp = step.get("completed_at") or run.get("updated_at") or step["started_at"]
+                last = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                if last.tzinfo is None:
+                    raise Stop("Invalid workflow completion timestamp.")
+                if now - max(started, last) < dt.timedelta(hours=6):
+                    return False
     return True
 
 
@@ -82,11 +105,13 @@ def launch_once(oci, set_enabled, args):
     print("Oracle accepted the instance creation. Workflow disabled. Check instance state and IP in Oracle; running/SSH readiness is not yet verified.")
 
 
-def main():
+def main(phase="provision"):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise Stop("Run only through the guarded GitHub workflow.")
     env = os.environ
-    required = ["GH_TOKEN", "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "OCI_USER_OCID",
+    required = ["GH_TOKEN", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"]
+    if phase == "provision":
+        required += ["OCI_USER_OCID",
                 "OCI_TENANCY_OCID", "OCI_FINGERPRINT", "OCI_REGION", "OCI_PRIVATE_KEY",
                 "OCI_COMPARTMENT_ID", "OCI_SUBNET_ID", "OCI_AVAILABILITY_DOMAIN",
                 "OCI_IMAGE_ID", "OCI_SSH_PUBLIC_KEY"]
@@ -120,15 +145,39 @@ def main():
         return
     if int(env.get("GITHUB_RUN_ATTEMPT", "1")) != 1:
         raise Stop("Do not re-run provisioning jobs. Use a new run only after cooldown and Oracle inspection.")
-    history = github(workflow_path + "/runs?per_page=100")["workflow_runs"]
-    if not cooled_down(history, env["GITHUB_RUN_ID"], dt.datetime.now(dt.timezone.utc)):
-        print("Six-hour cooldown since the previous workflow run has not elapsed. No OCI requests.")
-        return
     if not deadline(env.get("OCI_RETRY_UNTIL", ""), dt.datetime.now(dt.timezone.utc)):
         enabled(False)
-        raise Stop("Retry deadline expired/invalid or over seven days away. Workflow disabled.")
+        raise Stop("OCI_RETRY_UNTIL is missing, expired, invalid or over seven days away. Workflow disabled.")
     if env.get("OCI_FREE_TIER_CONFIRMED") != "true":
-        raise Stop("Owner must confirm tenancy-wide free allowance, platform image and no competing provisioning first.")
+        raise Stop("Set OCI_FREE_TIER_CONFIRMED only after checking the tenancy-wide free allowance and no competing provisioning.")
+    if phase == "gate":
+        now = dt.datetime.now(dt.timezone.utc)
+        def pages(path, key):
+            values = []
+            for page in range(1, 11):
+                result = github(path + ("&" if "?" in path else "?") + f"per_page=100&page={page}")
+                batch = result[key]
+                values.extend(batch)
+                if len(batch) < 100:
+                    return values
+            raise Stop("Workflow history exceeds inspection bound; stop and inspect before retrying.")
+        # Query all recent runs, including retries/cancellations; never trust only
+        # a single page. A seven-day retry window also bounds history work.
+        since = (now - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        history = pages(workflow_path + "/runs?created=%3E%3D" + since, "workflow_runs")
+        def jobs(run_id):
+            return pages(f"actions/runs/{int(run_id)}/jobs?filter=all", "jobs")
+        if not cooled_down(history, env["GITHUB_RUN_ID"], now, jobs):
+            print("Six-hour cooldown since the last OCI request phase has not elapsed. This check does not reset it.")
+            return
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write("ready=true\n")
+        print("Cooldown complete. OCI request phase may proceed.")
+        return
+    # Direct execution is not a route around the gate: only the workflow sets
+    # this value from this run's successful preflight output.
+    if env.get("OCI_GATE_READY") != "true":
+        raise Stop("OCI request phase requires this run's successful cooldown gate.")
     # Reject malformed config instead of silently stripping arbitrary characters.
     for key in ["OCI_USER_OCID", "OCI_TENANCY_OCID", "OCI_COMPARTMENT_ID", "OCI_SUBNET_ID", "OCI_IMAGE_ID"]:
         if not re.fullmatch(r"ocid1\.[A-Za-z0-9._-]+", env[key]):
@@ -197,7 +246,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        main("gate" if sys.argv[1:] == ["--gate"] else "provision")
     except Stop as error:
         print(str(error))
         raise SystemExit(1) from None
