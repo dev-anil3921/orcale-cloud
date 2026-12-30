@@ -18,16 +18,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Install pinned OCI CLI
-        run: |
-          python3 -m venv "$RUNNER_TEMP/oci-cli"
-          "$RUNNER_TEMP/oci-cli/bin/pip" install --disable-pip-version-check 'oci-cli==3.99.1'
-          echo "$RUNNER_TEMP/oci-cli/bin" >> "$GITHUB_PATH"
-      - name: One guarded launch attempt
+      - name: Check cooldown and configuration
+        id: gate
         env:
           GH_TOKEN: ${{ github.token }}
           OCI_RETRY_UNTIL: ${{ vars.OCI_RETRY_UNTIL }}
           OCI_FREE_TIER_CONFIRMED: ${{ vars.OCI_FREE_TIER_CONFIRMED }}
+        run: python3 scripts/oci-free-vm.py --gate
+      - name: Install pinned OCI CLI
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/oci-cli"
+          "$RUNNER_TEMP/oci-cli/bin/pip" install --disable-pip-version-check 'oci-cli==3.99.1'
+          echo "$RUNNER_TEMP/oci-cli/bin" >> "$GITHUB_PATH"
+      - name: OCI request phase
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCI_RETRY_UNTIL: ${{ vars.OCI_RETRY_UNTIL }}
+          OCI_FREE_TIER_CONFIRMED: ${{ vars.OCI_FREE_TIER_CONFIRMED }}
+          OCI_GATE_READY: ${{ steps.gate.outputs.ready }}
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
