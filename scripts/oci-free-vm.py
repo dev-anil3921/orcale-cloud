@@ -18,14 +18,21 @@ class Stop(Exception):
     pass
 
 
-def response_data(raw, operation):
+def response_data(raw, operation, allow_empty_list=False):
+    # OCI CLI 3.99.1 cli_util.render suppresses output for an empty list.
+    # Caller permits this ONLY after rc=0 from unfiltered instance list --all.
+    if allow_empty_list and not raw.strip():
+        return []
     try:
         payload = json.loads(raw)
     except (ValueError, TypeError):
         raise Stop(f"{operation}: response was empty or invalid JSON; no raw response logged.") from None
     if not isinstance(payload, dict) or "data" not in payload:
         raise Stop(f"{operation}: response missing expected data field.")
-    return payload["data"]
+    data = payload["data"]
+    if allow_empty_list and (not isinstance(data, list) or any(not isinstance(item, dict) for item in data)):
+        raise Stop(f"{operation}: expected a list of instance records.")
+    return data
 
 
 def diagnostic(error):
@@ -204,7 +211,10 @@ def main(phase="provision"):
                     # Rate limits and lookup failures must not be treated as empty inventory.
                     category = rejection(result.stderr)
                     raise Stop(f"{operation} failed ({category}); no launch. Raw API output withheld.")
-                return response_data(result.stdout, operation)
+                return response_data(
+                    result.stdout, operation,
+                    allow_empty_list=tuple(args[:3]) == ("compute", "instance", "list") and "--all" in args,
+                )
             return result
 
         regions = oci("iam", "region-subscription", "list", "--all")
