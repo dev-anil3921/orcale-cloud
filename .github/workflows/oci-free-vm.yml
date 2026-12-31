@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check cooldown and configuration
+      - name: Check configuration
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -32,7 +32,6 @@ jobs:
           "$RUNNER_TEMP/oci-cli/bin/pip" install --disable-pip-version-check 'oci-cli==3.99.1'
           echo "$RUNNER_TEMP/oci-cli/bin" >> "$GITHUB_PATH"
       - name: OCI request phase
-        id: attempt
         if: steps.gate.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -50,11 +49,3 @@ jobs:
           OCI_IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
           OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
         run: python3 scripts/oci-free-vm.py
-      # Fixed marker names are read by the cooldown gate. Missing markers keep
-      # the conservative wait (e.g. cancellation after the Oracle response).
-      - name: OCI confirmed capacity rejection
-        if: success() && steps.attempt.outputs.retry_reason == 'capacity'
-        run: echo 'Confirmed capacity rejection; eligible again after 30 minutes.'
-      - name: OCI confirmed rate limit
-        if: success() && steps.attempt.outputs.retry_reason == 'rate-limit'
-        run: echo 'Confirmed rate limit; back off for six hours.'
