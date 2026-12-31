@@ -49,48 +49,7 @@ def deadline(value, now):
         return False
 
 
-def cooled_down(runs, current_id, now, jobs_for_run):
-    """Only entered OCI request steps consume cooldown, never skipped gates.
-
-    Legacy steps count conservatively during migration to this workflow version.
-    """
-    for run in runs:
-        if str(run["id"]) == str(current_id) or run.get("conclusion") == "skipped":
-            continue
-        if run.get("status") == "completed" and run.get("updated_at"):
-            updated = dt.datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
-            if updated.tzinfo is None:
-                raise Stop("Invalid run update timestamp.")
-            if now - updated >= dt.timedelta(hours=6):
-                continue
-        for job in jobs_for_run(run["id"]):
-            steps = job.get("steps", [])
-            capacity_confirmed = any(s.get("name") == "OCI confirmed capacity rejection" and
-                                     s.get("conclusion") == "success" for s in steps)
-            rate_limited = any(s.get("name") == "OCI confirmed rate limit" and
-                               s.get("conclusion") == "success" for s in steps)
-            delay = dt.timedelta(minutes=30) if capacity_confirmed and not rate_limited else dt.timedelta(hours=6)
-            for step in steps:
-                if step.get("name") not in ("OCI request phase", "One guarded launch attempt"):
-                    continue
-                if step.get("conclusion") == "skipped" or step.get("status") == "queued":
-                    continue
-                if not step.get("started_at"):
-                    raise Stop("Incomplete OCI step history; no requests permitted.")
-                started = dt.datetime.fromisoformat(step["started_at"].replace("Z", "+00:00"))
-                if started.tzinfo is None:
-                    raise Stop("Invalid workflow step timestamp.")
-                # Use completion time when available: launch may occur late in a step.
-                stamp = step.get("completed_at") or run.get("updated_at") or step["started_at"]
-                last = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                if last.tzinfo is None:
-                    raise Stop("Invalid workflow completion timestamp.")
-                if now - max(started, last) < delay:
-                    return False
-    return True
-
-
-def launch_once(oci, set_enabled, args, record_result=lambda category: None):
+def launch_once(oci, set_enabled, args):
     # Acknowledged durable disable BEFORE the request. Failure/cancellation leaves
     # subsequent scheduled runs disabled, even if OCI accepted the request.
     set_enabled(False)
@@ -98,10 +57,8 @@ def launch_once(oci, set_enabled, args, record_result=lambda category: None):
     if result.returncode:
         category = rejection(result.stderr)
         if category in ("capacity", "rate-limit"):
-            record_result(category)
             set_enabled(True)
-            wait = "30 minutes" if category == "capacity" else "six hours"
-            print(f"OCI {category}; no immediate retry. Retry after {wait}; schedule timing may vary.")
+            print(f"OCI {category}; no retry inside this run. A future trigger may try again; no script cooldown.")
             return
         raise Stop("Launch outcome needs inspection. Workflow remains disabled; do not blindly re-enable.")
     try:
@@ -152,40 +109,21 @@ def main(phase="provision"):
         print("Workflow disabled; queued run will not launch.")
         return
     if int(env.get("GITHUB_RUN_ATTEMPT", "1")) != 1:
-        raise Stop("Do not re-run provisioning jobs. Use a new run only after cooldown and Oracle inspection.")
+        raise Stop("Do not re-run provisioning jobs. Use a new workflow dispatch instead.")
     if not deadline(env.get("OCI_RETRY_UNTIL", ""), dt.datetime.now(dt.timezone.utc)):
         enabled(False)
         raise Stop("OCI_RETRY_UNTIL is missing, expired, invalid or over seven days away. Workflow disabled.")
     if env.get("OCI_FREE_TIER_CONFIRMED") != "true":
         raise Stop("Set OCI_FREE_TIER_CONFIRMED only after checking the tenancy-wide free allowance and no competing provisioning.")
     if phase == "gate":
-        now = dt.datetime.now(dt.timezone.utc)
-        def pages(path, key):
-            values = []
-            for page in range(1, 11):
-                result = github(path + ("&" if "?" in path else "?") + f"per_page=100&page={page}")
-                batch = result[key]
-                values.extend(batch)
-                if len(batch) < 100:
-                    return values
-            raise Stop("Workflow history exceeds inspection bound; stop and inspect before retrying.")
-        # Query all recent runs, including retries/cancellations; never trust only
-        # a single page. A seven-day retry window also bounds history work.
-        since = (now - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        history = pages(workflow_path + "/runs?created=%3E%3D" + since, "workflow_runs")
-        def jobs(run_id):
-            return pages(f"actions/runs/{int(run_id)}/jobs?filter=all", "jobs")
-        if not cooled_down(history, env["GITHUB_RUN_ID"], now, jobs):
-            print("Retry wait has not elapsed: 30 minutes after confirmed capacity rejection; six hours for rate limits or unclassified prior attempts. This check does not reset it.")
-            return
         with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             output.write("ready=true\n")
-        print("Cooldown complete. OCI request phase may proceed.")
+        print("Configuration valid. OCI request phase may proceed.")
         return
     # Direct execution is not a route around the gate: only the workflow sets
     # this value from this run's successful preflight output.
     if env.get("OCI_GATE_READY") != "true":
-        raise Stop("OCI request phase requires this run's successful cooldown gate.")
+        raise Stop("OCI request phase requires this run's successful configuration gate.")
     # Reject malformed config instead of silently stripping arbitrary characters.
     for key in ["OCI_USER_OCID", "OCI_TENANCY_OCID", "OCI_COMPARTMENT_ID", "OCI_SUBNET_ID", "OCI_IMAGE_ID"]:
         if not re.fullmatch(r"ocid1\.[A-Za-z0-9._-]+", env[key]):
@@ -242,10 +180,6 @@ def main(phase="provision"):
             raise Stop("Choose the reviewed Ubuntu 24.04 aarch64 platform image.")
         if image.get("compartment-id") is not None:
             raise Stop("Custom images are not permitted by this free-platform-image workflow.")
-        def record_result(category):
-            with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                output.write(f"retry_reason={category}\n")
-
         launch_once(oci, enabled, ["compute", "instance", "launch",
             "--compartment-id", env["OCI_COMPARTMENT_ID"], "--availability-domain", ad,
             "--shape", "VM.Standard.A1.Flex", "--shape-config", '{"ocpus":2,"memoryInGBs":12}',
@@ -253,7 +187,7 @@ def main(phase="provision"):
             "--subnet-id", env["OCI_SUBNET_ID"], "--assign-public-ip", "true",
             "--is-pv-encryption-in-transit-enabled", "true",
             "--instance-options", '{"areLegacyImdsEndpointsDisabled":true}',
-            "--display-name", "po-watchdog-pilot", "--ssh-authorized-keys-file", str(ssh)], record_result)
+            "--display-name", "po-watchdog-pilot", "--ssh-authorized-keys-file", str(ssh)])
 
 
 if __name__ == "__main__":
