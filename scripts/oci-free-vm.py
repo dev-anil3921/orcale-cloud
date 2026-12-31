@@ -11,10 +11,38 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+import urllib.error
 
 
 class Stop(Exception):
     pass
+
+
+def response_data(raw, operation):
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError):
+        raise Stop(f"{operation}: response was empty or invalid JSON; no raw response logged.") from None
+    if not isinstance(payload, dict) or "data" not in payload:
+        raise Stop(f"{operation}: response missing expected data field.")
+    return payload["data"]
+
+
+def diagnostic(error):
+    # Exception text may contain keys, URLs or API payloads. Only fixed categories.
+    if isinstance(error, FileNotFoundError):
+        return "required executable or file was not found"
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "command timed out"
+    if isinstance(error, KeyError):
+        return "response or configuration is missing an expected field"
+    if isinstance(error, (TypeError, AttributeError)):
+        return "response has an unexpected structure"
+    if isinstance(error, ValueError):
+        return "invalid value or response format"
+    if isinstance(error, OSError):
+        return "network or local I/O failure"
+    return "unexpected internal failure"
 
 
 def rejection(raw):
@@ -92,9 +120,18 @@ def main(phase="provision"):
             headers={"Authorization": f"Bearer {env['GH_TOKEN']}",
                      "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
             data=b"" if method == "PUT" else None)
-        with urllib.request.urlopen(request, timeout=30) as response:
-            body = response.read()
-            return json.loads(body) if body else None
+        operation = "GitHub workflow " + ("read" if method == "GET" else "state update")
+        print(f"Checking {operation}.", flush=True)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                body = response.read()
+                return json.loads(body) if body else None
+        except urllib.error.HTTPError as error:
+            raise Stop(f"{operation} failed with HTTP {int(error.code)}. Check Actions permissions and repository policy.") from None
+        except urllib.error.URLError:
+            raise Stop(f"{operation} failed: network connection error.") from None
+        except (ValueError, TypeError):
+            raise Stop(f"{operation} failed: invalid JSON response.") from None
 
     run = github(f"actions/runs/{int(env['GITHUB_RUN_ID'])}")
     workflow_path = f"actions/workflows/{int(run['workflow_id'])}"
@@ -145,18 +182,29 @@ def main(phase="provision"):
         config.chmod(0o600)
         ssh = root / "ssh.pub"
         ssh.write_text(public_key + "\n")
+        print("Validating SSH public-key format.", flush=True)
         if subprocess.run(["ssh-keygen", "-l", "-f", str(ssh)], capture_output=True).returncode:
             raise Stop("Invalid SSH public key.")
 
         def oci(*args, check=True):
+            labels = {
+                ("iam", "region-subscription", "list"): "OCI home-region lookup",
+                ("compute", "instance", "list"): "OCI instance inventory",
+                ("network", "subnet", "get"): "OCI subnet lookup",
+                ("compute", "image", "get"): "OCI image lookup",
+                ("compute", "instance", "launch"): "OCI launch request",
+            }
+            operation = labels.get(tuple(args[:3]), "OCI command")
+            print(f"Starting {operation}.", flush=True)
             result = subprocess.run(["oci", "--config-file", str(config), "--no-retry",
                                      "--connection-timeout", "15", "--read-timeout", "60",
                                      *args, "--output", "json"], capture_output=True, text=True, timeout=90)
             if check:
                 if result.returncode:
                     # Rate limits and lookup failures must not be treated as empty inventory.
-                    raise Stop("OCI preflight failed; no launch. Wait for next scheduled check.")
-                return json.loads(result.stdout)["data"]
+                    category = rejection(result.stderr)
+                    raise Stop(f"{operation} failed ({category}); no launch. Raw API output withheld.")
+                return response_data(result.stdout, operation)
             return result
 
         regions = oci("iam", "region-subscription", "list", "--all")
@@ -196,7 +244,7 @@ if __name__ == "__main__":
     except Stop as error:
         print(str(error))
         raise SystemExit(1) from None
-    except Exception:
+    except Exception as error:
         # Never print raw OCI/HTTP errors, config, OCIDs, IPs or credentials.
-        print("Operation failed. No automatic immediate retry. Inspect workflow state and Oracle before re-enabling.")
+        print(f"Operation failed: {diagnostic(error)}. See the last operation label above. Inspect workflow state and Oracle before re-enabling.")
         raise SystemExit(1) from None
